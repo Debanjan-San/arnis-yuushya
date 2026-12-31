@@ -1,0 +1,140 @@
+name: PR Benchmark Report
+
+# Fork PRs get a read-only token, so the comment is posted from here. This workflow never runs PR code.
+permissions: {}
+
+on:
+  workflow_run:
+    workflows: [PR Benchmark]
+    types: [completed]
+  issue_comment:
+    types: [created]
+
+jobs:
+  comment:
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Read result and format summary
+        id: comment_body
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # Runs from before main was measured along with the PR have no comparison.
+          if ! gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n benchmark-comparison -D result; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          # The file was written by PR code, so accept only well-formed values.
+          field() { grep -m1 -E "^$1=$2\$" result/benchmark.txt | cut -d= -f2; }
+          number='[1-9][0-9]{0,8}'
+          pr=$(field pr "$number")
+          sha=$(field sha '[0-9a-f]{40}')
+          main_ms=$(field main_ms "$number")
+          pr_ms=$(field pr_ms "$number")
+          main_kb=$(field main_kb "$number")
+          pr_kb=$(field pr_kb "$number")
+          if [ -z "$pr" ] || [ -z "$pr_ms" ] || [ -z "$pr_kb" ] || [ "$sha" != "$HEAD_SHA" ]; then
+            echo "::error::Malformed benchmark result"; exit 1
+          fi
+          # Also stops a result being posted on another PR, and skips stale results after a push.
+          if [ "$(gh pr view "$pr" -R "$GITHUB_REPOSITORY" --json headRefOid -q .headRefOid)" != "$sha" ]; then
+            echo "PR #$pr no longer points at $sha, skipping"
+            echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+
+          tenths() { echo "$(($1 / 10)).$(($1 % 10))"; }
+          percent() {
+            if [ "$1" -lt 0 ]; then echo "-$(tenths "${1#-}")%"; else echo "+$(tenths "$1")%"; fi
+          }
+          seconds() { tenths $((($1 + 50) / 100)); }
+
+          time_line="🏗️ Generation time: **$(seconds "$pr_ms")s**"
+          mem_line="🧠 Peak memory: **$((pr_kb / 1024)) MB**"
+          note="_Both ran three times in turns on one machine, without downloads. The seconds depend on the machine GitHub picks, the difference does not."
+          if [ -z "$main_ms" ] || [ -z "$main_kb" ]; then
+            verdict="⚪ main did not run here, so there is nothing to compare."
+            mem_verdict=""
+            note="_The seconds depend on the machine GitHub picks."
+          else
+            # Changes in tenths of a percent.
+            time_change=$(( (pr_ms - main_ms) * 1000 / main_ms ))
+            mem_change=$(( (pr_kb - main_kb) * 1000 / main_kb ))
+            time_line+=", main **$(seconds "$main_ms")s** (**$(percent "$time_change")**)"
+            mem_line+=", main **$((main_kb / 1024)) MB** (**$(percent "$mem_change")**)"
+
+            if [ "$time_change" -le -30 ]; then
+              verdict="✅ This PR **improves generation time**."
+            elif [ "$time_change" -lt 30 ]; then
+              verdict="🟢 Generation time is unchanged."
+            elif [ "$time_change" -lt 100 ]; then
+              verdict="⚠️ This PR **worsens generation time**."
+            else
+              verdict="🚨 This PR **drastically worsens generation time**."
+            fi
+
+            if [ "$mem_change" -le -100 ]; then
+              mem_verdict="✅ This PR **drastically reduces peak memory**."
+            elif [ "$mem_change" -le -30 ]; then
+              mem_verdict="🌱 This PR **reduces peak memory**."
+            elif [ "$mem_change" -lt 30 ]; then
+              mem_verdict="🟢 Peak memory is unchanged."
+            elif [ "$mem_change" -lt 150 ]; then
+              mem_verdict="⚠️ This PR **increases peak memory**."
+            else
+              mem_verdict="🚨 This PR **drastically increases peak memory**."
+            fi
+          fi
+
+          {
+            echo "summary<<EOF"
+            echo "${time_line}"
+            echo "${mem_line}"
+            echo ""
+            echo "${verdict}"
+            [ -z "$mem_verdict" ] || echo "${mem_verdict}"
+            echo ""
+            echo "🔢 Commit: [\`${sha:0:7}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${sha})"
+            echo "📅 **Last benchmark:** $(date -u "+%Y-%m-%d %H:%M:%S UTC")"
+            echo ""
+            echo "${note} You can retrigger the benchmark by commenting \`retrigger-benchmark\`._"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Comment benchmark result on PR
+        if: steps.comment_body.outputs.skip != 'true'
+        uses: thollander/actions-comment-pull-request@v3
+        with:
+          message: ${{ steps.comment_body.outputs.summary }}
+          comment-tag: benchmark-report
+          pr-number: ${{ steps.comment_body.outputs.pr }}
+
+  retrigger:
+    if: |
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request != null &&
+      contains(github.event.comment.body, 'retrigger-benchmark')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      # Re-run the PR's own benchmark run, so PR code keeps its read-only token.
+      - name: Re-run the benchmark for the PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.issue.number }}
+        run: |
+          sha=$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefOid -q .headRefOid)
+          run=$(gh run list -R "$GITHUB_REPOSITORY" -w pr-benchmark.yml -e pull_request -c "$sha" -L 1 --json databaseId -q '.[0].databaseId')
+          if [ -z "$run" ]; then
+            echo "::error::No benchmark run for $sha yet. Push a commit or reopen the PR."; exit 1
+          fi
+          gh run rerun "$run" -R "$GITHUB_REPOSITORY"
